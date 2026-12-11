@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Deadlock source breakdown</title>
+<style>
+  :root {
+    --bg: #14171c; --panel: #1b2027; --line: #2c333d; --text: #e7e2d6; --muted: #98a0ac;
+    --items: #e0a63a; --kit: #3fb8a6; --weapon: #d9627a; --other: #7f8ba3;
+    --serif: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+    --sans: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  @media (prefers-color-scheme: light) {
+    :root { --bg: #f3f0e8; --panel: #fbf9f3; --line: #d8d2c3; --text: #22262b; --muted: #5f6772;
+            --items: #b67a0c; --kit: #1c8576; --weapon: #b83d57; --other: #5e6a82; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.5 var(--sans); }
+  main { max-width: 1100px; margin: 0 auto; padding: 28px 20px 60px; }
+  h1 { font: 600 28px/1.2 var(--serif); margin: 0 0 4px; }
+  .sub { color: var(--muted); margin: 0 0 22px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-bottom: 18px; }
+  select, button { font: inherit; color: var(--text); background: var(--panel); border: 1px solid var(--line);
+                   border-radius: 6px; padding: 8px 12px; }
+  button[aria-pressed="true"] { border-color: var(--text); }
+  button:focus-visible, select:focus-visible { outline: 2px solid var(--items); outline-offset: 2px; }
+  .tabs { display: flex; gap: 6px; }
+  .share { display: flex; height: 34px; border-radius: 6px; overflow: hidden; border: 1px solid var(--line); margin: 6px 0 4px; }
+  .share div { display: flex; align-items: center; padding: 0 10px; font-size: 13px; color: #111; white-space: nowrap; overflow: hidden; }
+  .legend { display: flex; flex-wrap: wrap; gap: 14px; color: var(--muted); font-size: 13px; margin-bottom: 14px; }
+  .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; }
+  .chart { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px; }
+  svg { width: 100%; height: auto; display: block; }
+  .tip { position: fixed; pointer-events: none; background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
+         padding: 8px 10px; font-size: 13px; display: none; max-width: 280px; z-index: 5; }
+  table { width: 100%; border-collapse: collapse; margin-top: 18px; font-size: 14px; }
+  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--line); }
+  td.n, th.n { text-align: right; font-variant-numeric: tabular-nums; }
+  .note { color: var(--muted); font-size: 13px; margin-top: 14px; max-width: 80ch; }
+  .empty { color: var(--muted); padding: 40px 10px; text-align: center; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Where the numbers come from</h1>
+  <p class="sub" id="sub"></p>
+  <div class="controls">
+    <label>Hero <select id="hero"></select></label>
+    <div class="tabs" role="group" aria-label="Metric">
+      <button data-m="damage">Damage dealt</button>
+      <button data-m="healing">Healing</button>
+      <button data-m="negation">Damage negation</button>
+    </div>
+    <button id="mode" aria-pressed="false" title="Switch between amount per bucket and running total">Cumulative</button>
+  </div>
+  <div id="share"></div>
+  <div class="legend" id="legend"></div>
+  <div class="chart"><svg id="svg" viewBox="0 0 1000 380" role="img" aria-label="Stacked source graph"></svg></div>
+  <div class="tip" id="tip"></div>
+  <div id="table"></div>
+  <p class="note" id="note"></p>
+</main>
+<script>
+const DATA = /*__DATA__*/null;
+const COLORS = {"Items":"var(--items)","Kit abilities & passives":"var(--kit)","Weapon & melee":"var(--weapon)","Other":"var(--other)"};
+const SHADES = [1, .82, .66, .52];            // lightness steps so each item in a category is distinguishable
+const $ = id => document.getElementById(id);
+const fmt = n => Math.round(n).toLocaleString();
+const state = { hero: 0, metric: "damage", cumulative: false };
+
+DATA.heroes.sort((a, b) => a.team - b.team || a.hero.localeCompare(b.hero));
+$("sub").textContent = (DATA.match_id ? "Match " + DATA.match_id + " · " : "") + DATA.bucket_seconds + "s buckets";
+$("hero").innerHTML = DATA.heroes.map((h, i) => `<option value="${i}">${h.hero} (${h.player})</option>`).join("");
+$("hero").onchange = e => { state.hero = +e.target.value; draw(); };
+document.querySelectorAll(".tabs button").forEach(b => b.onclick = () => { state.metric = b.dataset.m; draw(); });
+$("mode").onclick = () => { state.cumulative = !state.cumulative; $("mode").setAttribute("aria-pressed", state.cumulative); draw(); };
+
+function cumul(a) { let s = 0; return a.map(v => s += v); }
+function svgEl(tag, attrs, text) {
+  const e = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const k in attrs) e.setAttribute(k, attrs[k]);
+  if (text != null) e.textContent = text;
+  return e;
+}
+
+function layered(series) {
+  // opacity per source within its category, strongest first
+  const seen = {};
+  return series.map(s => { const i = seen[s.category] = (seen[s.category] ?? -1) + 1;
+    return { ...s, opacity: SHADES[Math.min(i, SHADES.length - 1)] }; });
+}
+
+function drawStacked(series, yLabel) {
+  const svg = $("svg"); svg.innerHTML = "";
+  const n = DATA.n_buckets, W = 1000, H = 380, L = 64, R = 14, T = 12, B = 34;
+  const vals = series.map(s => state.cumulative ? cumul(s.values) : s.values);
+  const stackTop = Array.from({length: n}, (_, i) => vals.reduce((a, v) => a + v[i], 0));
+  const max = Math.max(1, ...stackTop);
+  const x = i => L + (n === 1 ? 0 : (i / (n - 1)) * (W - L - R));
+  const y = v => T + (1 - v / max) * (H - T - B);
+
+  for (let g = 0; g <= 4; g++) {
+    const v = max * g / 4, yy = y(v);
+    svg.appendChild(svgEl("line", {x1: L, x2: W - R, y1: yy, y2: yy, stroke: "var(--line)"}));
+    svg.appendChild(svgEl("text", {x: L - 8, y: yy + 4, "text-anchor": "end", fill: "var(--muted)", "font-size": 12}, fmt(v)));
+  }
+  const step = Math.max(1, Math.ceil(n / 10));
+  for (let i = 0; i < n; i += step) {
+    const m = Math.floor(i * DATA.bucket_seconds / 60), s = (i * DATA.bucket_seconds) % 60;
+    svg.appendChild(svgEl("text", {x: x(i), y: H - 12, "text-anchor": "middle", fill: "var(--muted)", "font-size": 12},
+      m + ":" + String(s).padStart(2, "0")));
+  }
+  svg.appendChild(svgEl("text", {x: 14, y: 14, fill: "var(--muted)", "font-size": 12}, yLabel));
+
+  let base = new Array(n).fill(0);
+  series.forEach((s, k) => {
+    const top = base.map((b, i) => b + vals[k][i]);
+    const d = top.map((v, i) => (i ? "L" : "M") + x(i) + " " + y(v)).join(" ") + " " +
+              base.map((b, i) => "L" + x(n - 1 - i) + " " + y(base[n - 1 - i])).join(" ") + " Z";
+    const p = svgEl("path", {d, fill: COLORS[s.category] ?? COLORS.Other, "fill-opacity": s.opacity, stroke: "var(--bg)", "stroke-width": .6});
+    p.addEventListener("mousemove", ev => tip(ev, `<b>${s.name}</b><br>${s.category}<br>${fmt(s.total)} total`));
+    p.addEventListener("mouseleave", () => $("tip").style.display = "none");
+    svg.appendChild(p);
+    base = top;
+  });
+}
+
+function tip(ev, html) { const t = $("tip"); t.innerHTML = html; t.style.display = "block";
+  t.style.left = Math.min(ev.clientX + 14, innerWidth - 300) + "px"; t.style.top = ev.clientY + 14 + "px"; }
+
+function drawShare(totals) {
+  const sum = Object.values(totals).reduce((a, b) => a + b, 0);
+  if (!sum) { $("share").innerHTML = ""; $("legend").innerHTML = ""; return; }
+  $("share").innerHTML = `<div class="share">` + DATA.categories.filter(c => totals[c] > 0).map(c => {
+    const pct = totals[c] / sum * 100;
+    return `<div style="width:${pct}%;background:${COLORS[c]}" title="${c}: ${fmt(totals[c])}">${pct >= 9 ? pct.toFixed(0) + "% " + c : ""}</div>`;
+  }).join("") + `</div>`;
+  $("legend").innerHTML = DATA.categories.filter(c => totals[c] > 0)
+    .map(c => `<span><i style="background:${COLORS[c]}"></i>${c}: ${fmt(totals[c])} (${(totals[c] / sum * 100).toFixed(1)}%)</span>`).join("");
+}
+
+function drawTable(series) {
+  const rows = [...series].sort((a, b) => b.total - a.total).slice(0, 25);
+  $("table").innerHTML = rows.length ? `<table><thead><tr><th>Source</th><th>Category</th><th class="n">Total</th></tr></thead><tbody>` +
+    rows.map(s => `<tr><td>${s.name}</td><td>${s.category}</td><td class="n">${fmt(s.total)}</td></tr>`).join("") + `</tbody></table>` : "";
+}
+
+function draw() {
+  document.querySelectorAll(".tabs button").forEach(b => b.setAttribute("aria-pressed", b.dataset.m === state.metric));
+  const h = DATA.heroes[state.hero], svg = $("svg");
+  $("note").textContent = ""; $("table").innerHTML = "";
+  if (state.metric === "negation") {
+    const g = h.negation, n = DATA.n_buckets;
+    const series = [
+      { name: "Mitigated by resists", category: "Kit abilities & passives", values: g.mitigated, total: g.mitigated.reduce((a, b) => a + b, 0) },
+      { name: "Absorbed by barriers", category: "Items", values: g.absorbed, total: g.absorbed.reduce((a, b) => a + b, 0) },
+    ].map(s => ({ ...s, opacity: 1 }));
+    $("share").innerHTML = ""; 
+    const mit = series[0].total, ab = series[1].total, taken = g.taken.reduce((a, b) => a + b, 0);
+    const pct = mit + taken ? mit / (mit + taken) * 100 : 0;
+    $("legend").innerHTML = `<span>Prevented by resists: ${fmt(mit)} (${pct.toFixed(1)}% of incoming)</span><span>Absorbed by barriers: ${fmt(ab)}</span><span>Taken: ${fmt(taken)}</span>`;
+    drawStacked(series, state.cumulative ? "damage negated (running total)" : "damage negated per bucket");
+    const last = n - 1;
+    $("table").innerHTML = `<table><thead><tr><th>Permanent resist bonus at end of match</th><th class="n">Value</th></tr></thead><tbody>` +
+      `<tr><td>Bullet resist</td><td class="n">${(g.bullet_resist[last] * 100).toFixed(1)}%</td></tr>` +
+      `<tr><td>Spirit resist</td><td class="n">${(g.spirit_resist[last] * 100).toFixed(1)}%</td></tr></tbody></table>`;
+    $("note").textContent = "Negation is measured from real hits (pre-damage minus damage taken). Replays don't record which item gave which resist, so the resist bonuses above are the permanent stat gains Boon can see, shown separately. Units of the bonus depend on the stat catalog; treat them as relative.";
+    return;
+  }
+  const g = h[state.metric];
+  if (!g.series.length) {
+    svg.innerHTML = ""; $("share").innerHTML = ""; $("legend").innerHTML = "";
+    $("table").innerHTML = `<div class="empty">${state.metric === "healing" && DATA.heal_note ? DATA.heal_note : "No " + state.metric + " recorded for this hero."}</div>`;
+    return;
+  }
+  const series = layered(g.series);
+  drawShare(g.totals);
+  drawStacked(series, (state.metric === "damage" ? "damage to heroes" : "healing received") + (state.cumulative ? " (running total)" : " per bucket"));
+  drawTable(series);
+  if (state.metric === "healing") $("note").textContent = "Healing comes from the post-match summary, which records sources in intervals rather than per heal, so the graph is coarser than damage.";
+}
+draw();
+</script>
+</body>
+</html>
